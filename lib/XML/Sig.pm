@@ -63,6 +63,9 @@ XML::Sig->mk_accessors(qw(key));
 
 =item * L<Crypt::PK::ECC>
 
+=item * L<Crypt::OpenSSL3> (>= 0.013 Optional - required for ML-DSA and SLH-DSA
+signatures, and needs OpenSSL 3.5 or later)
+
 =back
 
 =cut
@@ -100,6 +103,38 @@ my %HASH_FUNCTION = (
 my %HMAC_FUNCTION = (
     _available_functions('Digest::SHA', 'hmac_', qw(sha1 sha224 sha256 sha384 sha512)),
 );
+
+# Post-quantum signature algorithms: ML-DSA (FIPS 204) and SLH-DSA
+# (FIPS 205).  The SignatureMethod identifiers come from
+# draft-eastlake-rfc9231bis-xmlsec-uris and are EXPERIMENTAL until that
+# draft is published as an RFC.  The key is the XML::Sig key type, which
+# is also the fragment of the SignatureMethod URI; the value is the name
+# OpenSSL uses for the algorithm.  These are signed and verified with
+# Crypt::OpenSSL3, which is loaded only when one of them is used.
+use constant NS_DSIG11       => 'http://www.w3.org/2009/xmldsig11#';
+use constant NS_DSIG_MORE_26 => 'http://www.w3.org/2026/08/xmldsig-more#';
+
+my %PQ_ALGORITHM = (
+    'ml-dsa-44'          => 'ML-DSA-44',
+    'ml-dsa-65'          => 'ML-DSA-65',
+    'ml-dsa-87'          => 'ML-DSA-87',
+    'slh-dsa-sha2-128s'  => 'SLH-DSA-SHA2-128s',
+    'slh-dsa-sha2-128f'  => 'SLH-DSA-SHA2-128f',
+    'slh-dsa-sha2-192s'  => 'SLH-DSA-SHA2-192s',
+    'slh-dsa-sha2-192f'  => 'SLH-DSA-SHA2-192f',
+    'slh-dsa-sha2-256s'  => 'SLH-DSA-SHA2-256s',
+    'slh-dsa-sha2-256f'  => 'SLH-DSA-SHA2-256f',
+    'slh-dsa-shake-128s' => 'SLH-DSA-SHAKE-128s',
+    'slh-dsa-shake-128f' => 'SLH-DSA-SHAKE-128f',
+    'slh-dsa-shake-192s' => 'SLH-DSA-SHAKE-192s',
+    'slh-dsa-shake-192f' => 'SLH-DSA-SHAKE-192f',
+    'slh-dsa-shake-256s' => 'SLH-DSA-SHAKE-256s',
+    'slh-dsa-shake-256f' => 'SLH-DSA-SHAKE-256f',
+);
+
+# Full SignatureMethod URI to key type.  The URI read from a document being
+# verified is untrusted and must only ever be looked up here.
+my %PQ_SIGNATURE_METHOD = map { (NS_DSIG_MORE_26 . $_) => $_ } keys %PQ_ALGORITHM;
 
 ##
 ## _hash_function($name)
@@ -140,7 +175,23 @@ This module supports the following signature methods:
 
 =item * HMAC
 
+=item * ML-DSA-44, ML-DSA-65 and ML-DSA-87 (FIPS 204), optionally encoded as x509
+
+=item * SLH-DSA, all twelve SHA2 and SHAKE parameter sets (FIPS 205),
+optionally encoded as x509
+
 =back
+
+ML-DSA and SLH-DSA support is B<EXPERIMENTAL>.  The SignatureMethod
+identifiers (C<http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65> and so on)
+and the C<SignatureContext> element are taken from the Internet-Draft
+I<draft-eastlake-rfc9231bis-xmlsec-uris>, which has not yet been published
+as an RFC and could still change.  They require L<Crypt::OpenSSL3> built
+against OpenSSL 3.5 or later.  A public key that is not carried in an X509
+certificate is encoded as a C<dsig11:DEREncodedKeyValue> element
+(XML Signature 1.1).  Note that these signatures are large: an ML-DSA-65
+SignatureValue is around 4.4 KB of base64 and SLH-DSA ranges from 7.8 KB
+to 49 KB.
 
 This module supports the following canonicalization methods and transforms:
 
@@ -261,7 +312,8 @@ RSA, DSA and ECDSA will be used.
 
 Passing sig_hash to new allows you to specify the SignatureMethod
 hashing algorithm used when signing the SignedInfo.  RSA and ECDSA
-supports the hashes specified sha1, sha224, sha256, sha384 and sha512
+supports the hashes specified sha1, sha224, sha256, sha384 and sha512.
+It is ignored for ML-DSA and SLH-DSA keys, which have no separate hash.
 
 DSA supports only sha1 and sha256 (but you really should not sign
 anything with DSA anyway).  This is over-ridden by the key's signature
@@ -291,6 +343,20 @@ Some applications such as Net::SAML2 expect to sign a fragment of the
 full XML document so is this is true (1) it will not include the
 XML Declaration at the beginning of the signed XML.  False (0) or
 undefined returns an XML document starting with the XML Declaration.
+
+=item B<signature_context>
+
+B<EXPERIMENTAL>.  The context string for ML-DSA and SLH-DSA signatures: a
+string of at most 255 octets used for domain separation.  When signing,
+a non-empty context is used to create the signature and is also placed,
+base64 encoded, in a C<SignatureContext> child of C<SignatureMethod> so
+that the signature is self-describing.  When verifying, a context given
+here is always the one used: the signature is invalid if the document
+carries a different C<SignatureContext>, or none when this context is
+non-empty.  When no context is given here the verifier uses the one in
+the document, or the empty string if there is none.  A document that
+carries a C<SignatureContext> with any other SignatureMethod fails to
+verify.
 
 =back
 
@@ -345,6 +411,16 @@ sub new {
     }
     if ( exists $params->{ 'hmac_key' } ) {
         $self->_load_hmac_key_info;
+    }
+
+    if ( exists $params->{ signature_context } ) {
+        my $context = $params->{ signature_context };
+        $context = encode_utf8( $context ) if utf8::is_utf8( $context );
+        confess "signature_context must not exceed 255 octets"
+            if length( $context ) > 255;
+        confess "signature_context is only supported with ML-DSA and SLH-DSA keys"
+            if defined $self->{ key_type } && !exists $PQ_ALGORITHM{ $self->{ key_type } };
+        $self->{ signature_context } = $context;
     }
 
     if ( exists $params->{ sig_hash } && grep { $_ eq $params->{ sig_hash } } ('sha224', 'sha256', 'sha384', 'sha512', 'ripemd160'))
@@ -508,6 +584,8 @@ sub sign {
             $signature = encode_base64( $self->_calc_ecdsa_signature( $signed_info_canon ), "\n" );
         } elsif ($self->{key_type} eq 'rsa') {
             $signature = encode_base64( $self->_calc_rsa_signature( $signed_info_canon ), "\n" );
+        } elsif (exists $PQ_ALGORITHM{ $self->{key_type} }) {
+            $signature = encode_base64( $self->_calc_pq_signature( $signed_info_canon ), "\n" );
         } else {
             if ( defined $self->{ hmac_key } ) {
                 $signature = encode_base64( $self->_calc_hmac_signature( $signed_info_canon ), "\n" );
@@ -574,6 +652,8 @@ sub verify {
     $parser->registerNs('ec', 'http://www.w3.org/2001/10/xml-exc-c14n#');
     $parser->registerNs('saml', 'urn:oasis:names:tc:SAML:2.0:assertion');
     $parser->registerNs('ecdsa', 'http://www.w3.org/2001/04/xmldsig-more#');
+    $parser->registerNs('dsig11', NS_DSIG11);
+    $parser->registerNs('dsigmore26', NS_DSIG_MORE_26);
 
     my $signature_nodeset = $parser->findnodes('//dsig:Signature');
 
@@ -669,16 +749,40 @@ sub verify {
         # Get SignatureMethod Algorithim
         my $signature_method = $parser->findvalue(
                 'dsig:SignedInfo/dsig:SignatureMethod/@Algorithm', $signature_node);
-        $signature_method =~ s/^.*[#]//;
-        $signature_method =~ s/^rsa-//;
-        $signature_method =~ s/^dsa-//;
-        $signature_method =~ s/^ecdsa-//;
-        $signature_method =~ s/^hmac-//;
+        delete $self->{pq_alg};
+        delete $self->{pq_context};
+        if (exists $PQ_SIGNATURE_METHOD{$signature_method}) {
+            # ML-DSA or SLH-DSA: the full URI is allow-listed and there is
+            # no separate hash algorithm
+            $self->{pq_alg}     = $PQ_SIGNATURE_METHOD{$signature_method};
+            $self->{sig_method} = undef;
+            $self->{sig_hash}   = undef;
+            print ("   SignatureMethod: $self->{pq_alg}\n") if $DEBUG;
 
-        # The name comes from the document: allow-list it before use
-        $self->{sig_method} = _hash_function($signature_method);
-        $self->{ sig_hash } = $signature_method;
-        print ("   SignatureMethod: $signature_method\n") if $DEBUG;
+            my $context = $self->_verify_signature_context($signature_node);
+            return 0 unless defined $context;
+            $self->{pq_context} = $context;
+        }
+        else {
+            # A SignatureContext is only permitted with the algorithms above
+            if ($parser->exists(
+                    'dsig:SignedInfo/dsig:SignatureMethod/dsigmore26:SignatureContext',
+                    $signature_node)) {
+                print ("   SignatureContext is not permitted with $signature_method\n") if $DEBUG;
+                return 0;
+            }
+
+            $signature_method =~ s/^.*[#]//;
+            $signature_method =~ s/^rsa-//;
+            $signature_method =~ s/^dsa-//;
+            $signature_method =~ s/^ecdsa-//;
+            $signature_method =~ s/^hmac-//;
+
+            # The name comes from the document: allow-list it before use
+            $self->{sig_method} = _hash_function($signature_method);
+            $self->{ sig_hash } = $signature_method;
+            print ("   SignatureMethod: $signature_method\n") if $DEBUG;
+        }
 
         # Get the SignedInfo and obtain its Canonical form
         my ($signed_info) = $parser->findnodes('dsig:SignedInfo', $signature_node);
@@ -696,7 +800,11 @@ sub verify {
             }
         }
         elsif (!defined $self->{cert_obj} && defined $self->{ hmac_key }) {
-            # use the provided cert to verify
+            if (defined $self->{pq_alg}) {
+                print ("   $self->{pq_alg} signature cannot be verified with an HMAC key\n") if $DEBUG;
+                return 0;
+            }
+            # use the provided hmac key to verify
             unless ($self->_verify_hmac($signed_info_canon,$signature)) {
                 print "not verified by hmac-" . $self->{ sig_hash }, "\n" if $DEBUG;
                 return 0;
@@ -711,21 +819,33 @@ sub verify {
                 'RSAKeyValue' => '_verify_rsa',
                 'DSAKeyValue' => '_verify_dsa',
                 'ECDSAKeyValue' => '_verify_ecdsa',
+                'DEREncodedKeyValue' => '_verify_der_encoded_key',
+            );
+            # XML Signature 1.1 places DEREncodedKeyValue directly in
+            # KeyInfo; some implementations put it inside KeyValue
+            my %keyinfo_xpath = (
+                'X509Data' => 'dsig:KeyInfo/dsig:X509Data',
+                'RSAKeyValue' => 'dsig:KeyInfo/dsig:KeyValue/dsig:RSAKeyValue',
+                'DSAKeyValue' => 'dsig:KeyInfo/dsig:KeyValue/dsig:DSAKeyValue',
+                'ECDSAKeyValue' => 'dsig:KeyInfo/dsig:KeyValue/dsig:ECDSAKeyValue',
+                'DEREncodedKeyValue' => 'dsig:KeyInfo/dsig11:DEREncodedKeyValue'
+                    . ' | dsig:KeyInfo/dsig:KeyValue/dsig11:DEREncodedKeyValue',
             );
             my $keyinfo_nodeset;
-            foreach my $key_info_sig_type ( qw/X509Data RSAKeyValue DSAKeyValue ECDSAKeyValue/ ) {
-                if ( $key_info_sig_type eq 'X509Data' ) {
-                    $keyinfo_nodeset = $parser->find(
-                            "dsig:KeyInfo/dsig:$key_info_sig_type", $signature_node);
-                    #print ("   keyinfo_nodeset X509Data: $keyinfo_nodeset\n") if $DEBUG;
-                } else {
-                    $keyinfo_nodeset = $parser->find(
-                            "dsig:KeyInfo/dsig:KeyValue/dsig:$key_info_sig_type", $signature_node);
-                    #print ("   keyinfo_nodeset [DR]SAKeyValue: $keyinfo_nodeset\n") if $DEBUG;
-                }
+            foreach my $key_info_sig_type ( qw/X509Data RSAKeyValue DSAKeyValue ECDSAKeyValue DEREncodedKeyValue/ ) {
+                $keyinfo_nodeset = $parser->find(
+                        $keyinfo_xpath{$key_info_sig_type}, $signature_node);
                 if ( $keyinfo_nodeset->size ) {
                     my $verify_method = $verify_dispatch{$key_info_sig_type};
                     print ("   Verify Method: $verify_method\n") if $DEBUG;
+                    # An ML-DSA or SLH-DSA key is only carried in X509Data
+                    # or DEREncodedKeyValue
+                    if ( defined $self->{pq_alg}
+                        && $key_info_sig_type ne 'X509Data'
+                        && $key_info_sig_type ne 'DEREncodedKeyValue' ) {
+                        print ("$key_info_sig_type cannot carry a $self->{pq_alg} key\n") if $DEBUG;
+                        return 0;
+                    }
                     if ( ! $self->$verify_method($keyinfo_nodeset->get_node(0),
                             $signed_info_canon, $signature) ) {
                         print ("keyinfo_nodeset->get_node: " . $keyinfo_nodeset->get_node(0) . "\n") if $DEBUG;
@@ -1163,6 +1283,28 @@ sub _verify_x509_cert {
     # Decode signature and verify
     my $bin_signature = decode_base64($sig);
 
+    # key_alg_name is 'ML-DSA-65', 'SLH-DSA-SHA2-128s' and so on for
+    # post-quantum keys: lower cased it is the XML::Sig key type
+    my $cert_key_type = lc $cert->key_alg_name;
+
+    if (defined $self->{pq_alg} || exists $PQ_ALGORITHM{$cert_key_type}) {
+        # The certificate key and the SignatureMethod must name the same
+        # parameter set
+        if (!defined $self->{pq_alg} || $self->{pq_alg} ne $cert_key_type) {
+            print ("   certificate key $cert_key_type does not match the SignatureMethod\n") if $DEBUG;
+            return 0;
+        }
+
+        _assert_pq_installed($cert_key_type);
+        my $pkey = $self->_pq_public_key_from_cert($cert);
+        if ($self->_pq_verify($pkey, $cert_key_type, $bin_signature,
+                $canonical, $self->{pq_context})) {
+            $self->{signer_cert} = $cert;
+            return 1;
+        }
+        return 0;
+    }
+
     if ($cert->key_alg_name eq 'id-ecPublicKey') {
         eval {require Crypt::PK::ECC; CryptX->VERSION('0.036'); 1}
         or confess "Crypt::PK::ECC 0.036+ needs to be installed so
@@ -1565,6 +1707,315 @@ sub _load_ecdsa_key {
 }
 
 ##
+## _pq_available()
+##
+## Returns: integer (1 True, 0 False) if Crypt::OpenSSL3 can be loaded
+##
+sub _pq_available {
+    return eval { require Crypt::OpenSSL3; 1 } ? 1 : 0;
+}
+
+##
+## _assert_pq_installed($type)
+##
+## Arguments:
+##    $type:    string key type (ml-dsa-65, slh-dsa-sha2-128s, ...)
+##
+## Returns: nothing, confesses unless Crypt::OpenSSL3 is installed
+##
+sub _assert_pq_installed {
+    my ($type) = @_;
+
+    _pq_available()
+        or confess "Crypt::OpenSSL3 needs to be installed so that we can
+             handle $PQ_ALGORITHM{$type} signatures";
+    return;
+}
+
+##
+## _pq_error()
+##
+## Returns: string  the most recent OpenSSL error
+##
+sub _pq_error {
+    my $error = Crypt::OpenSSL3::get_error();
+    return $error ? $error->error_string : 'unknown error';
+}
+
+##
+## _pq_bio($text)
+##
+## Arguments:
+##    $text:    string PEM or other text
+##
+## Returns: Crypt::OpenSSL3::BIO holding the text
+##
+sub _pq_bio {
+    my ($text) = @_;
+
+    my $bio = Crypt::OpenSSL3::BIO->new_mem;
+    $bio->write($text);
+    return $bio;
+}
+
+##
+## _pq_signature_algorithm($type)
+##
+## Arguments:
+##    $type:    string key type (ml-dsa-65, slh-dsa-sha2-128s, ...)
+##
+## Returns: Crypt::OpenSSL3::Signature for the algorithm
+##
+## Confesses when the OpenSSL in use does not provide the algorithm
+## (OpenSSL 3.5 or later is required)
+##
+sub _pq_signature_algorithm {
+    my ($type) = @_;
+
+    _assert_pq_installed($type);
+    my $algorithm = Crypt::OpenSSL3::Signature->fetch($PQ_ALGORITHM{$type});
+    confess "OpenSSL does not provide $PQ_ALGORITHM{$type}
+             (OpenSSL 3.5 or later is required)" unless $algorithm;
+    return $algorithm;
+}
+
+##
+## _pq_context_params($context)
+##
+## Arguments:
+##    $context:    string context string, possibly undef or empty
+##
+## Returns: hash reference of signature parameters
+##
+sub _pq_context_params {
+    my ($context) = @_;
+
+    return { 'context-string' => $context }
+        if defined $context && length $context;
+    return {};
+}
+
+##
+## _pq_key_type($key_text)
+##
+## Arguments:
+##    $key_text:    string PKCS#8 private key as PEM
+##
+## Returns: string key type (ml-dsa-65, ...) if the key is an ML-DSA or
+##          SLH-DSA key, otherwise undef.  Also undef when Crypt::OpenSSL3
+##          is not installed, so that other keys load as before.
+##
+sub _pq_key_type {
+    my ($key_text) = @_;
+
+    return unless _pq_available();
+
+    my $pkey = Crypt::OpenSSL3::PKey->read_pem_private_key(_pq_bio($key_text));
+    Crypt::OpenSSL3::clear_error();
+    return unless $pkey;
+
+    my $type = lc $pkey->get_type_name;
+    return exists $PQ_ALGORITHM{$type} ? $type : undef;
+}
+
+##
+## _pq_public_key_from_cert($cert)
+##
+## Arguments:
+##    $cert:    Crypt::OpenSSL::X509 certificate
+##
+## Returns: Crypt::OpenSSL3::PKey public key of the certificate
+##
+sub _pq_public_key_from_cert {
+    my $self = shift;
+    my ($cert) = @_;
+
+    my $x509 = Crypt::OpenSSL3::X509->read_pem(_pq_bio($cert->as_string))
+        or confess "Unable to read certificate: " . _pq_error();
+    my $pkey = $x509->get_pubkey
+        or confess "Unable to read certificate public key: " . _pq_error();
+    return $pkey;
+}
+
+##
+## _pq_sign($pkey, $type, $data, $context)
+##
+## Arguments:
+##    $pkey:       Crypt::OpenSSL3::PKey private key
+##    $type:       string key type (ml-dsa-65, ...)
+##    $data:       string data to sign
+##    $context:    string context string or undef
+##
+## Returns: string  raw signature
+##
+sub _pq_sign {
+    my $self = shift;
+    my ($pkey, $type, $data, $context) = @_;
+
+    my $algorithm = _pq_signature_algorithm($type);
+    my $ctx = Crypt::OpenSSL3::PKey::Context->new($pkey);
+    # ML-DSA and SLH-DSA sign the whole message in one call
+    $ctx->sign_message_init($algorithm, _pq_context_params($context))
+        or confess "Unable to initialise $PQ_ALGORITHM{$type} signing: " . _pq_error();
+    my $signature = $ctx->sign($data);
+    confess "Unable to sign with $PQ_ALGORITHM{$type}: " . _pq_error()
+        unless defined $signature;
+    return $signature;
+}
+
+##
+## _pq_verify($pkey, $type, $signature, $data, $context)
+##
+## Arguments:
+##    $pkey:       Crypt::OpenSSL3::PKey public key
+##    $type:       string key type named by the SignatureMethod
+##    $signature:  string raw signature
+##    $data:       string signed data
+##    $context:    string context string or undef
+##
+## Returns: integer (1 True, 0 False) if signature is valid
+##
+sub _pq_verify {
+    my $self = shift;
+    my ($pkey, $type, $signature, $data, $context) = @_;
+
+    # The key must be for the parameter set named by the SignatureMethod
+    if (lc($pkey->get_type_name) ne $type) {
+        print ("   key type " . $pkey->get_type_name . " does not match the SignatureMethod\n") if $DEBUG;
+        return 0;
+    }
+
+    my $algorithm = _pq_signature_algorithm($type);
+    my $ctx = Crypt::OpenSSL3::PKey::Context->new($pkey);
+    my $valid = $ctx->verify_message_init($algorithm, _pq_context_params($context))
+        && $ctx->verify($signature, $data);
+    Crypt::OpenSSL3::clear_error();
+    return $valid ? 1 : 0;
+}
+
+##
+## _verify_signature_context($signature_node)
+##
+## Arguments:
+##    $signature_node:    XML::LibXML::Node of the Signature
+##
+## Returns: string  the context string to verify with (possibly empty),
+##          or undef when the signature must be treated as invalid
+##
+## Applies the SignatureContext rules of draft-eastlake-rfc9231bis:
+## at most one element, at most 255 decoded octets, and a context
+## specified by the application always takes precedence over, and must
+## agree with, the one carried in the document.
+##
+sub _verify_signature_context {
+    my $self = shift;
+    my ($signature_node) = @_;
+
+    my $nodes = $self->{parser}->findnodes(
+        'dsig:SignedInfo/dsig:SignatureMethod/dsigmore26:SignatureContext',
+        $signature_node);
+
+    if ($nodes->size > 1) {
+        print ("   more than one SignatureContext\n") if $DEBUG;
+        return;
+    }
+
+    my $document_context;
+    if ($nodes->size == 1) {
+        $document_context = decode_base64(_trim($nodes->get_node(1)->textContent));
+        if (length($document_context) > 255) {
+            print ("   SignatureContext exceeds 255 octets\n") if $DEBUG;
+            return;
+        }
+    }
+
+    if (defined $self->{signature_context}) {
+        my $application_context = $self->{signature_context};
+        if (defined $document_context) {
+            if ($document_context ne $application_context) {
+                print ("   SignatureContext differs from the application context\n") if $DEBUG;
+                return;
+            }
+        }
+        elsif (length $application_context) {
+            print ("   SignatureContext missing but the application context is non-empty\n") if $DEBUG;
+            return;
+        }
+        return $application_context;
+    }
+
+    return defined $document_context ? $document_context : '';
+}
+
+##
+## _verify_der_encoded_key($context,$canonical,$sig)
+##
+## Arguments:
+##    $context:     XML::LibXML::Node of the DEREncodedKeyValue
+##    $canonical:   string Canonical XML to verify
+##    $sig:         string Base64 encode of the signature
+##
+## Returns: integer (1 True, 0 False) if signature is valid
+##
+## Verify an ML-DSA or SLH-DSA signature with the DER SubjectPublicKeyInfo
+## carried in a dsig11:DEREncodedKeyValue
+##
+sub _verify_der_encoded_key {
+    my $self = shift;
+    my ($context, $canonical, $sig) = @_;
+
+    die "XML::Sig - DEREncodedKeyValue is only supported with ML-DSA and SLH-DSA signatures\n"
+        unless defined $self->{pq_alg};
+    _assert_pq_installed($self->{pq_alg});
+
+    my $der  = decode_base64(_trim($context->textContent));
+    my $pkey = Crypt::OpenSSL3::PKey->decode_der_public_key($der);
+    Crypt::OpenSSL3::clear_error();
+    unless ($pkey) {
+        print ("   unable to decode DEREncodedKeyValue\n") if $DEBUG;
+        return 0;
+    }
+
+    return $self->_pq_verify($pkey, $self->{pq_alg}, decode_base64($sig),
+        $canonical, $self->{pq_context});
+}
+
+##
+## _load_pq_key($key_text, $type)
+##
+## Arguments:
+##    $key_text:    string PKCS#8 private key as PEM
+##    $type:        string key type (ml-dsa-65, ...)
+##
+## Returns: nothing
+##
+## Populate:
+##   self->{KeyInfo}
+##   self->{key_obj}
+##   self->{key_type}
+##
+sub _load_pq_key {
+    my $self = shift;
+    my ($key_text, $type) = @_;
+
+    _assert_pq_installed($type);
+
+    my $pkey = Crypt::OpenSSL3::PKey->read_pem_private_key(_pq_bio($key_text))
+        or confess "Unable to load $PQ_ALGORITHM{$type} key: " . _pq_error();
+
+    $self->{ key_obj }  = $pkey;
+    $self->{ key_type } = $type;
+
+    # There is no KeyValue child for these keys: the public key is carried
+    # as the DER SubjectPublicKeyInfo in dsig11:DEREncodedKeyValue
+    my $der = encode_base64($pkey->encode_der_public_key, '');
+    my $ns  = NS_DSIG11;
+    $self->{KeyInfo} = qq{<dsig:KeyInfo><dsig11:DEREncodedKeyValue xmlns:dsig11="$ns">$der</dsig11:DEREncodedKeyValue></dsig:KeyInfo>};
+
+    return;
+}
+
+##
 ## _load_dsa_key($key_text)
 ##
 ## Arguments:
@@ -1826,7 +2277,21 @@ sub _load_key {
         } elsif ( $text =~ m/BEGIN EC PRIVATE KEY/ ) {
             $self->_load_ecdsa_key( $text );
         } elsif ( $text =~ m/BEGIN PRIVATE KEY/ ) {
-            $self->_load_rsa_key( $text );
+            # PKCS#8 is RSA unless it holds an ML-DSA or SLH-DSA key
+            my $pq_type = _pq_key_type( $text );
+            if ( defined $pq_type ) {
+                $self->_load_pq_key( $text, $pq_type );
+            }
+            elsif ( _pq_available() ) {
+                $self->_load_rsa_key( $text );
+            }
+            else {
+                # Without Crypt::OpenSSL3 the key type cannot be sniffed,
+                # so say why an ML-DSA or SLH-DSA key fails to load
+                eval { $self->_load_rsa_key( $text ); 1 } or confess
+                    "Could not load key $file as RSA: $@ If this is an ML-DSA or "
+                    . "SLH-DSA key, Crypt::OpenSSL3 needs to be installed.";
+            }
         } elsif ($text =~ m/BEGIN CERTIFICATE/) {
             $self->_load_x509_key( $text );
         }
@@ -1878,11 +2343,22 @@ sub _signedinfo_xml {
     my ($digest_xml) = @_;
 
     my $algorithm;
+    my $signature_method;
     if (! defined $self->{key_type} && defined $self->{ hmac_key } ) {
         $self->{key_type} = 'hmac';
     }
 
-    if ( $self->{ sig_hash } eq 'sha1' && $self->{key_type} ne 'ecdsa' ) {
+    if ( exists $PQ_ALGORITHM{ $self->{key_type} } ) {
+        $algorithm = NS_DSIG_MORE_26 . $self->{key_type};
+        # A non-empty context string is carried in SignatureContext so
+        # that the signature is self-describing
+        if ( defined $self->{ signature_context } && length $self->{ signature_context } ) {
+            my $context = encode_base64( $self->{ signature_context }, '' );
+            my $ns = NS_DSIG_MORE_26;
+            $signature_method = qq{<dsig:SignatureMethod Algorithm="$algorithm"><dsigmore26:SignatureContext xmlns:dsigmore26="$ns">$context</dsigmore26:SignatureContext></dsig:SignatureMethod>};
+        }
+    }
+    elsif ( $self->{ sig_hash } eq 'sha1' && $self->{key_type} ne 'ecdsa' ) {
         $algorithm = "http://www.w3.org/2000/09/xmldsig#$self->{key_type}-$self->{ sig_hash }";
     }
     elsif ( $self->{key_type} eq 'ecdsa' ) {
@@ -1900,10 +2376,13 @@ sub _signedinfo_xml {
         $algorithm = "http://www.w3.org/2001/04/xmldsig-more#$self->{key_type}-$self->{ sig_hash }";
     }
 
+    $signature_method = qq{<dsig:SignatureMethod Algorithm="$algorithm" />}
+        unless defined $signature_method;
+
     #return qq{<dsig:SignedInfo xmlns:dsig="http://www.w3.org/2000/09/xmldsig#">
     return qq{<dsig:SignedInfo xmlns:dsig="http://www.w3.org/2000/09/xmldsig#" xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">
                 <dsig:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#" />
-                <dsig:SignatureMethod Algorithm="$algorithm" />
+                $signature_method
                 $digest_xml
             </dsig:SignedInfo>};
 }
@@ -2063,6 +2542,27 @@ sub _calc_ecdsa_signature {
     # concatenation of r and s in that order ($r . $s).  In this
     # case sign_message_rfc7518 produces that
     return $bin_signature;
+}
+
+##
+## _calc_pq_signature($signed_info_canon)
+##
+## Arguments:
+##    $canonical:     string Canonical XML
+##
+## Returns: string  Signature
+##
+## Calculates an ML-DSA or SLH-DSA signature: the raw signature of the
+## whole canonical SignedInfo, with the context string if one was given
+##
+sub _calc_pq_signature {
+    my $self                = shift;
+    my $signed_info_canon   = shift;
+
+    print ("    Signing SignedInfo using $self->{key_type} key type\n") if $DEBUG;
+
+    return $self->_pq_sign($self->{key_obj}, $self->{key_type},
+        encode_utf8($signed_info_canon), $self->{signature_context});
 }
 
 ##
