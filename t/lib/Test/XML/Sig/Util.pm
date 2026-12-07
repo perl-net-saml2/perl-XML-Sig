@@ -12,6 +12,8 @@ our @EXPORT = qw(
     get_tmp_file
     slurp_file
     test_xmlsec1_ok
+    xmlsec1_sign
+    xmlsec1_verify
     test_dsa_ok
  );
 
@@ -60,6 +62,59 @@ sub test_xmlsec1_ok {
     }
 }
 
+#########################################################################
+# xmlsec1_sign
+#
+# Parameters:   $contents  XML containing a Signature template
+#               @args      further xmlsec1 arguments (keys, --id-attr:ID)
+#
+# Signs the template with xmlsec1 and returns the signed XML, or undef
+# (with a diag of the xmlsec1 output) when signing fails
+##########################################################################
+sub xmlsec1_sign {
+    my $contents = shift;
+
+    my $fh = get_tmp_file;
+    print $fh $contents;
+    close $fh;
+
+    my $out = get_tmp_file;
+    close $out;
+
+    my $xml_sec_args = join(" ", @_);
+    my $response = `xmlsec1 --sign $xml_sec_args --output @{[ $out->filename ]} @{[ $fh->filename ]} 2>&1`;
+    if ($? != 0) {
+        Test::More::diag("calling xmlsec1 --sign $xml_sec_args failed:\n$response");
+        return;
+    }
+
+    return slurp_file($out->filename);
+}
+
+#########################################################################
+# xmlsec1_verify
+#
+# Parameters:   $contents  signed XML
+#               @args      xmlsec1 arguments including --verify, as for
+#                          test_xmlsec1_ok
+#
+# Returns 1 when xmlsec1 verifies the XML and 0 when it does not.
+# Unlike test_xmlsec1_ok this does not assert, so it can be used for
+# signatures that must fail.
+##########################################################################
+sub xmlsec1_verify {
+    my $contents = shift;
+
+    my $fh = get_tmp_file;
+    print $fh $contents;
+    close $fh;
+
+    my $xml_sec_args = join(" ", @_);
+    my $response = `xmlsec1 $xml_sec_args @{[ $fh->filename ]} 2>&1`;
+
+    return ($? == 0 && $response =~ /Verification status: OK/) ? 1 : 0;
+}
+
 sub test_dsa_ok {
     return XML::Sig::check_dsa_version();
 }
@@ -91,6 +146,9 @@ sub get_xmlsec_features {
     my $transforms = `xmlsec1 --list-transforms`;
     my $sha1_support = 0;
     $sha1_support = 1 if ($transforms =~ /\bsha1\b/mg);
+    # ML-DSA and SLH-DSA (xmlsec 1.3.10 or later built against OpenSSL 3.5)
+    my $ml_dsa  = ($transforms =~ /"ml-dsa-65"/) ? 1 : 0;
+    my $slh_dsa = ($transforms =~ /"slh-dsa-sha2-128s"/) ? 1 : 0;
 
     my %xmlsec = (
                     installed   => 1,
@@ -103,6 +161,8 @@ sub get_xmlsec_features {
                     lax_key_search => ($major >= 1 and $minor >= 3) ? 1 : 0,
                     sha1_support => $sha1_support,
                     dsakeyvalue => 0,
+                    ml_dsa      => $ml_dsa,
+                    slh_dsa     => $slh_dsa,
                 );
     return \%xmlsec;
 }
