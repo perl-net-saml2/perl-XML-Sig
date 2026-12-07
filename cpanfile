@@ -21,6 +21,7 @@ requires "strict" => "0";
 requires "vars" => "0";
 requires "warnings" => "0";
 recommends "Crypt::OpenSSL::DSA" => "0.20";
+recommends "Crypt::OpenSSL3" => "0.013";
 
 on 'test' => sub {
   requires "Crypt::OpenSSL::Guess" => "0";
